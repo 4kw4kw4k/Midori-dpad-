@@ -1,0 +1,32 @@
+{
+  "manifest_version": 2,
+  "name": "Midori D-pad",
+  "version": "2.6",
+  "description": "Navigation D-pad : surlignage de liens au clavier",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "dpad@midori-dpad"
+    }
+  },
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+build/
+gecko/
+files/
+*.apk
+*.aab
+*.aar
+*.keystore
+*.jks
+local.properties
