@@ -795,7 +795,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("À propos")
             .setMessage(
-                "Midori D-pad 2.0.6\nNavigateur Gecko (Firefox) navigable au clavier, " +
+                "Midori D-pad 2.0.8\nNavigateur Gecko (Firefox) navigable au clavier, " +
                     "pour Keitai sans écran tactile.\n\n" +
                     "Flèches haut/bas : défiler\n←/→ : lien précédent/suivant\n" +
                     "OK : ouvrir le lien surligné\nMenu/F1 : options\nRetour : page précédente\n\n" +

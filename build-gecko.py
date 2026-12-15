@@ -9,7 +9,7 @@ KOTLINC=HOME/'workspace/tools/kotlinc/bin/kotlinc'
 KOTLIN_STDLIB=HOME/'workspace/tools/kotlinc/lib/kotlin-stdlib.jar'
 ABI=sys.argv[1] if len(sys.argv)>1 else 'universal'
 BUILD=ROOT/'build/gecko'
-OUT=ROOT/'files'/('Midori-Dpad-2.0.0.apk' if ABI=='universal' else f'Midori-Dpad-2.0.6-{ABI}.apk')
+OUT=ROOT/'files'/('Midori-Dpad-2.0.0.apk' if ABI=='universal' else f'Midori-Dpad-2.0.8-{ABI}.apk')
 env=dict(os.environ, JAVA_HOME=str(JAVA_HOME), PATH=str(JAVA_HOME/'bin')+':'+os.environ['PATH'])
 def run(cmd, **kw):
     print('+',' '.join(str(c) for c in cmd[:6]),'...' if len(cmd)>6 else '')
@@ -114,7 +114,7 @@ for i,dest in enumerate(extracted):
 cmd=[BT/'aapt2','link','-o',BUILD/'unsigned.apk','-I',ANDROID_JAR,
  '--manifest',merged,'--java',BUILD/'gen',
  '--min-sdk-version','29','--target-sdk-version','34',
- '--version-code','10' if ABI=='universal' else '16','--version-name','2.0.0' if ABI=='universal' else '2.0.6',
+ '--version-code','10' if ABI=='universal' else '18','--version-name','2.0.0' if ABI=='universal' else '2.0.8',
  '-A',BUILD/'assets','-0','ja',
  '--extra-packages',':'.join(extra_packages),
  '--auto-add-overlay']+res_zips
