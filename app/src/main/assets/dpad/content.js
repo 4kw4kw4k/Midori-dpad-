@@ -5,14 +5,27 @@
   let selected = null;      // élément actuellement surligné
   let cosmeticDone = false;
   let lastSeq = -1;
+  let cookieHandled = false;   // priorité bandeau déjà proposée
+  let cookieReported = false;  // toast bandeau déjà envoyé
+  let cookiePriority = [];     // boutons cookies, Refuser d'abord
+  const cookieSet = new WeakSet();
 
-  // --- Canal vers le background (port persistant, reconnecté si coupé) ---
+  // --- Canal direct content script -> app native (connectNative) ---
+  // Pas de relais background : un maillon de moins. Requiert les
+  // permissions geckoViewAddons + nativeMessagingFromContent, sans
+  // lesquelles connectNative n'existe pas dans GeckoView (cause du
+  // « Liens D-pad en préparation » permanent des versions <= 2.0.8).
   let port = null;
   let reconnectDelay = 1000;
   function connect() {
     try {
-      port = browser.runtime.connect({ name: "dpad-content" });
+      port = browser.runtime.connectNative("browser");
       port.onMessage.addListener(handle);
+      setTimeout(() => {
+        const els = collect();
+        report("ready", { count: els.length, cookies: cookiePriority.length });
+        maybeReportCookie();
+      }, 50);
       port.onDisconnect.addListener(() => {
         port = null;
         setTimeout(connect, reconnectDelay);
@@ -25,13 +38,42 @@
     }
   }
   connect();
-  function report(type) {
-    if (port) { try { port.postMessage({ type: type }); } catch (e) {} }
+  function report(type, extra) {
+    if (port) {
+      try {
+        const msg = { type: type };
+        if (extra) for (const k in extra) msg[k] = extra[k];
+        port.postMessage(msg);
+      } catch (e) {}
+    }
+  }
+  function labelOf(e) {
+    const t = (e.getAttribute && (e.getAttribute("aria-label") ||
+      e.getAttribute("title") || e.getAttribute("placeholder"))) ||
+      e.innerText || e.value || e.alt || e.href || e.tagName || "";
+    return String(t).trim().replace(/\s+/g, " ").slice(0, 60);
+  }
+  function kindOf(e) {
+    if (cookieSet.has(e)) return "cookie";
+    const tag = e.tagName;
+    if (tag === "A") return "lien";
+    if (tag === "BUTTON" || (e.getAttribute && e.getAttribute("role") === "button"))
+      return "bouton";
+    if (tag === "INPUT") {
+      if (e.type === "checkbox") return "case";
+      if (e.type === "radio") return "radio";
+      if (e.type === "submit" || e.type === "button") return "bouton";
+      return "champ";
+    }
+    if (tag === "SELECT") return "liste";
+    if (tag === "TEXTAREA" || e.isContentEditable) return "champ";
+    if (tag === "IFRAME") return "captcha";
+    const role = e.getAttribute && e.getAttribute("role");
+    if (role) return role;
+    return "élément";
   }
 
   // --- Surbrillance : cadre superposé impossible à rater sur petit écran ---
-  // Un div fixe dessiné par-dessus la page : aucun style du site ne peut
-  // l'effacer, contrairement à un outline inline sur le lien.
   let overlay = null;
   function ensureOverlay() {
     if (overlay && overlay.isConnected) return overlay;
@@ -40,9 +82,9 @@
     overlay.setAttribute("style",
       "position:fixed!important;z-index:2147483647!important;" +
       "pointer-events:none!important;display:none;" +
-      "border:4px solid #1db954!important;border-radius:6px!important;" +
-      "background:rgba(29,185,84,0.35)!important;" +
-      "box-shadow:0 0 0 2px #ffffff,0 0 14px 4px rgba(29,185,84,0.9)!important;" +
+      "border:6px solid #00c853!important;border-radius:6px!important;" +
+      "background:rgba(0,200,83,0.45)!important;" +
+      "box-shadow:0 0 0 3px #000000,0 0 0 6px #ffffff,0 0 18px 6px rgba(0,200,83,0.95)!important;" +
       "box-sizing:border-box!important;margin:0!important;padding:0!important;");
     (document.documentElement || document.body).appendChild(overlay);
     return overlay;
@@ -65,7 +107,6 @@
     o.style.width = (r.width + pad * 2) + "px";
     o.style.height = (r.height + pad * 2) + "px";
   }
-  // Le cadre suit l'élément pendant le défilement.
   let rafPending = false;
   function schedulePlace() {
     if (rafPending || !selected) return;
@@ -75,95 +116,270 @@
   window.addEventListener("scroll", schedulePlace, true);
   window.addEventListener("resize", schedulePlace, true);
 
-  // --- Collecte des éléments actionnables, fraîche à chaque touche ---
-  // (le cache 2 s de la 2.0.3 gardait des éléments périmés après
-  // navigation ou défilement : fiabilité d'abord, le scan reste léger)
-  function collect() {
-    const nodes = document.querySelectorAll(
-      'a[href],button,input,select,textarea,[onclick],[role="button"],[tabindex]');
-    const out = [];
-    // Borné : sur une page énorme, getComputedStyle sur des milliers
-    // d'éléments à chaque touche sature le petit CPU du Keitai.
-    for (let i = 0; i < nodes.length && out.length < 1500; i++) {
-      const e = nodes[i];
-      if (e.disabled) continue;
-      if (e.tagName === "INPUT" && e.type === "hidden") continue;
-      if (e.getAttribute && e.getAttribute("tabindex") === "-1" &&
-          e.tagName !== "A" && e.tagName !== "BUTTON") continue;
-      const r = e.getBoundingClientRect();
-      if (r.width < 3 || r.height < 3) continue;
-      const cs = window.getComputedStyle(e);
-      if (cs.display === "none" || cs.visibility === "hidden" ||
-          parseFloat(cs.opacity) === 0) continue;
-      out.push(e);
-    }
-    return out;
-  }
-  function inViewport(e) {
+  // --- Bandeaux cookies : boutons détectés, jamais cliqués tout seuls ---
+  // Le filtre cosmétique masquait les bandeaux (display:none) : le site
+  // attendait un choix invisible, impossible à fermer. On ne les masque
+  // plus, on rend leurs boutons sélectionnables en priorité, Refuser
+  // d'abord pour éviter un OK accidentel sur Accepter.
+  const COOKIE_BOX =
+    '[id*="cookie" i],[class*="cookie" i],[id*="consent" i],' +
+    '[class*="consent" i],[id*="gdpr" i],[class*="gdpr" i],' +
+    '[class*="onetrust" i],[id*="onetrust" i],[class*="didomi" i],' +
+    '[class*="tarteaucitron" i],[class*="usercentrics" i],' +
+    '[class*="quantcast" i],[class*="sourcepoint" i],' +
+    '[aria-label*="cookie" i],[aria-label*="consent" i]';
+  const RE_REFUSE = /refuser|rejeter|reject|decline|refuse|sans accepter|continuer sans/i;
+  const RE_CLOSE = /fermer|close|j'ai compris|got it|×|✕/i;
+  const RE_ACCEPT = /accepter|accept|autoriser|allow|agree|j'accepte|^ok$/i;
+
+  function visibleRect(e) {
+    if (!e || e.disabled) return null;
+    if (e.tagName === "INPUT" && e.type === "hidden") return null;
+    if (e.getAttribute && e.getAttribute("aria-hidden") === "true") return null;
     const r = e.getBoundingClientRect();
+    if (r.width < 3 || r.height < 3) return null;
+    const cs = window.getComputedStyle(e);
+    if (cs.display === "none" || cs.visibility === "hidden" ||
+        parseFloat(cs.opacity) === 0) return null;
+    return r;
+  }
+  function inViewportRect(r) {
     return r.bottom > 0 && r.top < window.innerHeight &&
            r.right > 0 && r.left < window.innerWidth;
   }
 
+  function findCookieButtons() {
+    const refuse = [], close = [], accept = [];
+    const boxes = document.querySelectorAll(COOKIE_BOX);
+    for (let i = 0; i < boxes.length && i < 40; i++) {
+      const box = boxes[i];
+      if (!visibleRect(box)) continue;
+      const cand = box.querySelectorAll(
+        'button,a[href],input,[role="button"],[tabindex],div,span');
+      for (let j = 0; j < cand.length && j < 200; j++) {
+        const e = cand[j];
+        const text = labelOf(e);
+        if (!text || text.length > 40) continue;
+        // Un conteneur porte le texte de ses enfants : garder la feuille.
+        if (e.children && e.children.length > 0 &&
+            e.tagName !== "BUTTON" && e.tagName !== "A") continue;
+        if (!visibleRect(e)) continue;
+        if (RE_REFUSE.test(text)) refuse.push(e);
+        else if (RE_CLOSE.test(text)) close.push(e);
+        else if (RE_ACCEPT.test(text)) accept.push(e);
+      }
+    }
+    cookiePriority = refuse.concat(close, accept);
+    for (const e of cookiePriority) cookieSet.add(e);
+    if (!cookiePriority.length) { cookieHandled = false; cookieReported = false; }
+    return cookiePriority;
+  }
+  function maybeReportCookie() {
+    if (cookieReported || !cookiePriority.length) return;
+    const first = cookiePriority[0];
+    const r = first.getBoundingClientRect();
+    if (!inViewportRect(r)) return;
+    cookieReported = true;
+    report("cookie", { count: cookiePriority.length, label: labelOf(first) });
+  }
+  // Les bandeaux arrivent souvent après le chargement : observation
+  // bornée dans le temps, débouncée, pour ne pas peser sur le CPU.
+  let cookieTimer = null;
+  const cookieObserver = new MutationObserver(() => {
+    if (cookieTimer) return;
+    cookieTimer = setTimeout(() => {
+      cookieTimer = null;
+      findCookieButtons();
+      maybeReportCookie();
+    }, 600);
+  });
+  try {
+    cookieObserver.observe(document.documentElement,
+      { childList: true, subtree: true });
+    setTimeout(() => cookieObserver.disconnect(), 45000);
+  } catch (e) {}
+
+  // --- Collecte de tous les éléments actionnables, fraîche à chaque touche ---
+  const ACTIONABLE =
+    'a[href],button,input,select,textarea,summary,label[for],' +
+    '[role="button"],[role="link"],[role="checkbox"],[role="radio"],' +
+    '[role="switch"],[role="tab"],[role="menuitem"],[role="option"],' +
+    '[tabindex],[onclick],[contenteditable="true"],[contenteditable=""],' +
+    '[style*="cursor: pointer"],[style*="cursor:pointer"],' +
+    'iframe[src*="recaptcha"],iframe[title*="reCAPTCHA" i]';
+  function collect() {
+    findCookieButtons();
+    const nodes = document.querySelectorAll(ACTIONABLE);
+    const out = [];
+    const seen = new Set();
+    // Borné : getComputedStyle sur des milliers d'éléments à chaque
+    // touche sature le petit CPU du Keitai.
+    for (let i = 0; i < nodes.length && out.length < 1500; i++) {
+      const e = nodes[i];
+      if (seen.has(e) || e === overlay) continue;
+      if (e.getAttribute && e.getAttribute("tabindex") === "-1" &&
+          e.tagName !== "A" && e.tagName !== "BUTTON" &&
+          !cookieSet.has(e)) continue;
+      if (!visibleRect(e)) continue;
+      seen.add(e);
+      out.push(e);
+    }
+    // Boutons cookies en div/span : ajoutés même hors sélecteur.
+    for (const e of cookiePriority) {
+      if (!seen.has(e) && out.length < 1500 && visibleRect(e)) {
+        seen.add(e);
+        out.push(e);
+      }
+    }
+    return out;
+  }
+
+  function isEditable(e) {
+    return !!e && (e.tagName === "TEXTAREA" || e.tagName === "SELECT" ||
+      e.isContentEditable ||
+      (e.tagName === "INPUT" && ["text","search","email","password","tel",
+        "url","number"].indexOf(e.type) >= 0));
+  }
+  // Saisie dans un champ : l'app ne doit pas voler les touches 1..9.
+  document.addEventListener("focusin", e => {
+    report("focus", { editable: isEditable(e.target) });
+  }, true);
+  document.addEventListener("focusout", () => {
+    report("focus", { editable: false });
+  }, true);
   function select(e) {
     selected = e;
-    const editable = e.tagName === "INPUT" || e.tagName === "TEXTAREA" ||
-      e.tagName === "SELECT" || e.isContentEditable;
+    const editable = isEditable(e);
     if (!editable) {
       try { e.focus({ preventScroll: true }); } catch (err) {}
     }
     try { e.scrollIntoView({ block: "center", inline: "nearest" }); } catch (err) {}
     placeOverlay();
-    // Repositionner après le défilement effectif.
+    report("selected", { label: labelOf(e), kind: kindOf(e), editable: editable });
     requestAnimationFrame(placeOverlay);
     setTimeout(placeOverlay, 60);
     setTimeout(placeOverlay, 200);
   }
 
+  // --- Navigation spatiale : élément le plus proche dans la direction ---
   function move(dir) {
     const els = collect();
+    report("links", { count: els.length, cookies: cookiePriority.length });
     if (!els.length) { selected = null; placeOverlay(); report("noLinks"); return; }
-    let idx = selected ? els.indexOf(selected) : -1;
-    if (idx < 0) {
-      // Premier appui : premier (ou dernier) lien visible à l'écran,
-      // pas un lien hors écran en début de document.
-      const visible = els.filter(inViewport);
+
+    // Première flèche sur un bandeau cookies visible : on propose
+    // Refuser (ou Fermer, sinon Accepter), sans jamais cliquer.
+    if (!cookieHandled && cookiePriority.length) {
+      const target = cookiePriority.find(e => {
+        const r = e.getBoundingClientRect();
+        return inViewportRect(r);
+      });
+      if (target) {
+        cookieHandled = true;
+        select(target);
+        return;
+      }
+    }
+
+    const rects = new Map();
+    for (const e of els) rects.set(e, e.getBoundingClientRect());
+
+    if (!selected || !rects.has(selected)) {
+      const visible = els.filter(e => inViewportRect(rects.get(e)));
       const pool = visible.length ? visible : els;
-      select(dir > 0 ? pool[0] : pool[pool.length - 1]);
+      select((dir === "left" || dir === "up") ? pool[pool.length - 1] : pool[0]);
       return;
     }
-    idx = (idx + dir + els.length) % els.length;
-    select(els[idx]);
+
+    const cur = rects.get(selected);
+    const cx = cur.left + cur.width / 2, cy = cur.top + cur.height / 2;
+    let best = null, bestScore = Infinity;
+    for (const e of els) {
+      if (e === selected) continue;
+      const r = rects.get(e);
+      const ex = r.left + r.width / 2, ey = r.top + r.height / 2;
+      const dx = ex - cx, dy = ey - cy;
+      let primary, secondary;
+      if (dir === "right") { primary = dx; secondary = Math.abs(dy); }
+      else if (dir === "left") { primary = -dx; secondary = Math.abs(dy); }
+      else if (dir === "down") { primary = dy; secondary = Math.abs(dx); }
+      else { primary = -dy; secondary = Math.abs(dx); }
+      if (primary <= 2) continue;
+      // Distance dans la direction + fort malus d'écart latéral :
+      // on reste dans la même colonne/rangée quand c'est possible.
+      let score = primary + secondary * 3;
+      // Bonus si les rectangles se recouvrent sur l'axe secondaire.
+      const overlap = (dir === "left" || dir === "right")
+        ? Math.min(cur.bottom, r.bottom) - Math.max(cur.top, r.top)
+        : Math.min(cur.right, r.right) - Math.max(cur.left, r.left);
+      if (overlap > 0) score -= Math.min(overlap, 60);
+      if (score < bestScore) { bestScore = score; best = e; }
+    }
+    if (best) { select(best); return; }
+
+    // Rien dans cette direction : haut/bas défilent la page (lecture),
+    // gauche/droite bouclent dans l'ordre du document (ancien mode).
+    if (dir === "up" || dir === "down") {
+      report("edge", { dir: dir });
+      return;
+    }
+    const idx = els.indexOf(selected);
+    const step = dir === "right" ? 1 : -1;
+    select(els[(idx + step + els.length) % els.length]);
   }
 
   function click() {
     if (!selected || !selected.isConnected) { report("noSelection"); return; }
     const e = selected;
-    // Flash jaune bref pour montrer ce qui va être cliqué.
     const o = ensureOverlay();
     placeOverlay();
     o.style.borderColor = "#ffcc00";
     o.style.background = "rgba(255,204,0,0.55)";
     setTimeout(() => {
       if (selected !== e || !e.isConnected) { placeOverlay(); return; }
-      o.style.borderColor = "#1db954";
-      o.style.background = "rgba(29,185,84,0.35)";
-      if (e.tagName === "INPUT" || e.tagName === "TEXTAREA" ||
-          e.tagName === "SELECT") {
+      o.style.borderColor = "#00c853";
+      o.style.background = "rgba(0,200,83,0.45)";
+      // CAPTCHA Google : les tuiles vivent dans une iframe cross-origin,
+      // inaccessible ici. On peut seulement donner le focus au cadre ;
+      // aucun contournement ni résolution automatique.
+      if (e.tagName === "IFRAME") {
         try { e.focus(); } catch (err) {}
+        report("captcha");
+        return;
       }
+      const textInput = e.tagName === "TEXTAREA" || e.isContentEditable ||
+        (e.tagName === "INPUT" && ["text","search","email","password",
+          "tel","url","number"].indexOf(e.type) >= 0);
+      if (textInput || e.tagName === "SELECT") {
+        try { e.focus(); } catch (err) {}
+        if (e.tagName === "SELECT") e.click();
+        return;
+      }
+      // Lien, bouton, case, radio, tuile : clic réel.
       e.click();
     }, 180);
+  }
+
+  // OK tenu : menu du lien sélectionné (ou de son ancêtre lien).
+  function context() {
+    let e = selected;
+    if (e && e.tagName !== "A" && e.closest) e = e.closest("a[href]");
+    if (!e || !e.href || !/^https?:\/\//i.test(e.href)) {
+      report("noContext");
+      return;
+    }
+    report("context", { url: e.href.slice(0, 4096), label: labelOf(e) });
   }
 
   function cosmetic() {
     if (cosmeticDone) return;
     cosmeticDone = true;
     const s = document.createElement("style");
+    // Volontairement aucun sélecteur cookie/consent : masquer un bandeau
+    // sans répondre bloque le site et empêche de le fermer proprement.
     s.textContent = '[class*="ad-banner"],[id*="ad-banner"],[class*="adsbygoogle"],' +
       'ins.adsbygoogle,[class*="taboola"],[id*="taboola"],[class*="outbrain"],' +
-      '[class*="cookie-consent"],[id*="cookie-consent"],[class*="cookie-banner"],' +
-      '[id*="cookie-banner"],iframe[src*="doubleclick"],iframe[src*="googlesyndication"]' +
+      'iframe[src*="doubleclick"],iframe[src*="googlesyndication"]' +
       '{display:none!important}';
     (document.head || document.documentElement).appendChild(s);
   }
@@ -175,10 +391,14 @@
       if (msg.seq === lastSeq) return;
       lastSeq = msg.seq;
     }
-    if (msg.action === "move") move(msg.dir < 0 ? -1 : 1);
+    if (msg.action === "move") {
+      // Compatibilité ancien protocole dir numérique.
+      const dir = typeof msg.dir === "string" ? msg.dir
+        : (msg.dir < 0 ? "left" : "right");
+      move(dir);
+    }
     else if (msg.action === "click") click();
+    else if (msg.action === "context") context();
     else if (msg.action === "cosmetic") cosmetic();
   }
-  // Repli si un message arrive par tabs.sendMessage.
-  try { browser.runtime.onMessage.addListener(handle); } catch (e) {}
 })();

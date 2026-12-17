@@ -1,21 +1,18 @@
 {
   "manifest_version": 2,
   "name": "Midori D-pad",
-  "version": "2.6",
-  "description": "Navigation D-pad : surlignage de liens au clavier",
+  "version": "3.2",
+  "description": "Navigation D-pad spatiale : liens, boutons, cases, champs, cookies",
   "browser_specific_settings": {
     "gecko": {
       "id": "dpad@midori-dpad"
     }
   },
   "permissions": [
-    "nativeMessaging"
+    "nativeMessaging",
+    "nativeMessagingFromContent",
+    "geckoViewAddons"
   ],
-  "background": {
-    "scripts": [
-      "background.js"
-    ]
-  },
   "content_scripts": [
     {
       "matches": [
