@@ -44,6 +44,7 @@ class MainActivity : Activity() {
         // Référence faible : le délégué de l'extension vit dans le runtime,
         // il ne doit pas retenir une activité détruite.
         @Volatile private var current: WeakReference<MainActivity>? = null
+        private val TITLE_REGEX = Regex("[\\r\\n|]+")
     }
 
     private lateinit var geckoView: GeckoView
@@ -93,6 +94,7 @@ class MainActivity : Activity() {
     private var needsSurfaceRestore = false
     private var errorPageShown = false
     private var testRunning = false
+    private var lastUrlWritten = ""
     // Autorise le prochain chargement data: interne (accueil / page d'erreur)
     private var pendingInternalLoad = false
 
@@ -139,6 +141,7 @@ class MainActivity : Activity() {
         // malgré le filtre http/https du manifeste. On valide ici.
         val startUrl = intent?.dataString
         val lastUrl = prefs.getString("lastUrl", "") ?: ""
+        lastUrlWritten = lastUrl
         when {
             startUrl != null && isWebUrl(startUrl) -> loadUrl(startUrl)
             startUrl != null -> { toast("Lien bloqué : schéma non autorisé"); showHome() }
@@ -182,7 +185,7 @@ class MainActivity : Activity() {
     // Titre de page : jamais de saut de ligne ni de '|' (format de stockage
     // historique/favoris), longueur bornée (titre géant = prefs géantes).
     private fun sanitizeTitle(title: String): String =
-        title.replace(Regex("[\\r\\n|]+"), " ").trim().take(80)
+        title.replace(TITLE_REGEX, " ").trim().take(80)
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
@@ -244,7 +247,7 @@ class MainActivity : Activity() {
     private fun writeGeckoConfig(): String? {
         return try {
             val f = java.io.File(filesDir, "geckoview-config.yaml")
-            f.writeText(
+            val content =
                 "prefs:\n" +
                 // Un seul processus de contenu, pas d'isolation par site (Fission)
                 "  dom.ipc.processCount: 1\n" +
@@ -278,7 +281,9 @@ class MainActivity : Activity() {
                 "  media.peerconnection.enabled: false\n" +
                 "  geo.enabled: false\n" +
                 "  dom.webnotifications.enabled: false\n"
-            )
+            // Pas de réécriture flash à chaque démarrage si rien ne change.
+            val existing = try { f.readText() } catch (_: Exception) { null }
+            if (existing != content) f.writeText(content)
             f.absolutePath
         } catch (_: Exception) { null }
     }
@@ -357,7 +362,12 @@ class MainActivity : Activity() {
                     tab.blocked = 0
                     tab.errorShown = false
                     if (tab === activeTab) storageUrl(newUrl)?.let {
-                        prefs.edit().putString("lastUrl", it).apply()
+                        // apply() met une écriture disque en file : inutile
+                        // si l'URL stockée n'a pas changé (SPA, rechargement).
+                        if (it != lastUrlWritten) {
+                            lastUrlWritten = it
+                            prefs.edit().putString("lastUrl", it).apply()
+                        }
                     }
                 }
                 tab.url = newUrl
@@ -424,9 +434,22 @@ class MainActivity : Activity() {
             private var lastBucket = -1
             override fun onProgressChange(s: GeckoSession, value: Int) {
                 if (tab !== activeTab) return
-                progress.progress = value
-                progress.visibility = if (value in 1..99) View.VISIBLE else View.GONE
-                if (value >= 100) lastBucket = -1
+                // Gecko peut signaler la progression très souvent :
+                // redessiner la barre par paliers de 5 % suffit sur
+                // petit écran et évite des invalidations en rafale.
+                if (value in 1..99) {
+                    val bucket = value / 5
+                    if (bucket != lastBucket) {
+                        lastBucket = bucket
+                        progress.progress = value
+                        if (progress.visibility != View.VISIBLE)
+                            progress.visibility = View.VISIBLE
+                    }
+                } else {
+                    lastBucket = -1
+                    if (progress.visibility != View.GONE)
+                        progress.visibility = View.GONE
+                }
             }
             override fun onPageStop(s: GeckoSession, success: Boolean) {
                 if (tab === activeTab) progress.visibility = View.GONE
@@ -457,7 +480,10 @@ class MainActivity : Activity() {
         }
         session.contentBlockingDelegate = object : ContentBlocking.Delegate {
             override fun onContentBlocked(s: GeckoSession, event: ContentBlocking.BlockEvent) {
-                tab.blocked++; syncFromTab(tab)
+                // Des centaines d'événements par page possible : ne
+                // recopier que le compteur, pas tout l'état de l'onglet.
+                tab.blocked++
+                if (tab === activeTab) blockedCount = tab.blocked
             }
         }
         // Permissions web : refus explicite (géoloc, notifications, caméra,
@@ -1165,7 +1191,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("À propos")
             .setMessage(
-                "Midori D-pad 2.2.0\nNavigateur Gecko (Firefox) navigable au clavier, " +
+                "Midori D-pad 2.2.1\nNavigateur Gecko (Firefox) navigable au clavier, " +
                     "pour Keitai sans écran tactile.\n\n" +
                     "Flèches : élément le plus proche dans la direction " +
                     "(liens, boutons, cases, champs, bandeaux cookies)\n" +
@@ -1213,9 +1239,14 @@ class MainActivity : Activity() {
 
     private fun addHistory(title: String, url: String) {
         val stored = storageUrl(url) ?: return
+        val cleanTitle = sanitizeTitle(title)
         val list = readList("history")
+        // Rechargement de la même page : entrée déjà en tête, aucune
+        // réécriture des prefs (écriture disque) nécessaire.
+        val head = list.firstOrNull()
+        if (head != null && head.first == cleanTitle && head.second == stored) return
         list.removeAll { it.second == stored }
-        list.add(0, sanitizeTitle(title) to stored)
+        list.add(0, cleanTitle to stored)
         writeList("history", list.take(50))
     }
 
@@ -1245,8 +1276,14 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        // Un OK tenu ne doit pas déclencher son menu app en arrière-plan.
+        keyHandler.removeCallbacks(okLongRunnable)
+        okDownAt = 0L; okLongFired = false
         storageUrl(currentUrl)?.let {
-            prefs.edit().putString("lastUrl", it).apply()
+            if (it != lastUrlWritten) {
+                lastUrlWritten = it
+                prefs.edit().putString("lastUrl", it).apply()
+            }
         }
         for (t in tabs) try { t.session.setActive(false) } catch (_: Exception) {}
     }

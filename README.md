@@ -1,44 +1,50 @@
-# Midori D-pad (nom provisoire)
+# Midori D-pad
 
-Navigateur Android entièrement navigable au D-pad, pensé pour les Keitai
-Android 10 à clavier physique sans écran tactile (testé sur SHARP A207SH,
-1 Go de RAM, armeabi-v7a).
+Navigateur Android entièrement navigable au clavier physique / D-pad,
+pensé pour les Keitai Android sans écran tactile (testé sur SHARP
+A207SH, Android 10, 1 Go de RAM). Moteur GeckoView 128 (Firefox),
+réglé léger pour 1 Go : un seul processus de contenu, caches bornés,
+pas de préchargement, protection anti-traçage stricte intégrée.
 
-> **Projet personnel, non affilié à Midori ni à Astian.** « Midori » est le
-> nom du navigateur d'origine dont le squelette a servi de point de départ ;
-> le nom de ce projet est provisoire et pourra changer.
+Version actuelle : **2.2.1** (armv7 uniquement, voir `CHANGELOG.md`).
 
-## Version actuelle : v2.2.0 (armv7)
+## Utilisation
 
-Depuis la v2.0.8 : surbrillance des liens corrigée (permission
-`geckoViewAddons` manquante, extension réinstallée à chaque démarrage),
-navigation spatiale généralisée aux 4 flèches (liens, boutons, cases,
-champs, tuiles cliquables), bandeaux cookies affichés et sélectionnables
-avec Refuser surligné d'abord, jamais d'acceptation automatique, et
-onglets : touches 1 à 9 pour basculer (plafond 9), bouton Onglets,
-onglets inactifs en veille, OK tenu sur un lien pour l'ouvrir dans un
-nouvel onglet. Les tuiles images des CAPTCHA Google restent
-inaccessibles au D-pad (iframe cross-origin fermée).
+- Flèches : élément actionnable le plus proche dans la direction
+  (liens, boutons, cases, champs, listes, bandeaux cookies — Refuser
+  proposé en premier, jamais d'acceptation automatique).
+- Haut/bas en bout de sélection : défiler la page.
+- OK : cliquer l'élément surligné. OK tenu sur un lien : ouvrir,
+  nouvel onglet ou copier le lien.
+- Touches 1 à 9 : basculer d'onglet (9 maximum, inactifs en veille).
+  Les chiffres tapés dans un champ web restent de la saisie.
+- Menu : adresse/recherche, favoris, historique, bloqueur de pub,
+  zoom texte, mode bureau, diagnostic navigation.
 
-## Fonctionnalités
+Limite franche : les tuiles images des CAPTCHA Google vivent dans un
+cadre cross-origin inaccessible au D-pad ; la case peut se cocher si
+le site l'expose, aucun contournement.
 
-- Moteur GeckoView 128 (Mozilla), réglé léger pour 1 Go de RAM
-- Navigation spatiale : cadre vert bien visible, OK clique
-- Bloqueur de publicité et de traçage, compteur de blocages
-- Favoris, historique, zoom texte, mode bureau, DuckDuckGo
-- Saisie d'adresse par dialogue (Menu > Adresse / recherche)
-- Durcissement : seuls http/https chargés, schémas externes en liste
-  blanche sur geste explicite, géolocalisation/caméra/micro refusés
+## Build
 
-## Compilation
+```
+python3 build-gecko.py armv7
+```
 
-Les bibliothèques GeckoView (AAR) et dépendances téléchargées ne sont pas
-incluses dans ce dépôt. `build-gecko.py` les récupère et assemble l'APK
-manuellement (JDK 17, Android SDK 34, kotlinc) ; adaptez les chemins en
-tête du script et fournissez votre propre clé de signature, jamais
-incluse ici.
+Les bibliothèques GeckoView (AAR) et dépendances téléchargées ne sont
+pas incluses dans ce dépôt : `build-gecko.py` les récupère (JDK 17,
+Android SDK 34, kotlinc) ; adaptez les chemins en tête du script et
+fournissez votre propre clé de signature, jamais incluse ici.
 
-## Licences et crédits
+Produit `files/Midori-Dpad-<version>-armv7.apk`, signé avec la clé de
+débogage des tests (installation par-dessus la version précédente,
+réglages conservés). Ne pas ajouter de R8/tree-shaking, de filtrage
+de locales ni de compression maximale : la 2.0.7 ainsi optimisée
+plantait au démarrage sur l'appareil.
 
-Voir `NOTICE.md`. Dérivé du squelette Midori Android (WebView), sous GNU
-LGPL v3 (voir `LICENSE`) ; moteur GeckoView sous MPL 2.0.
+## Licences
+
+Voir `LICENSE` et `NOTICE.md`. GeckoView sous MPL 2.0 ; squelette
+d'origine Midori Android sous LGPL v3. « Midori » est le nom du
+navigateur d'origine ; ce projet n'est pas un produit officiel
+Midori/Astian.

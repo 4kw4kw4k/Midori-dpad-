@@ -17,6 +17,31 @@
   // « Liens D-pad en préparation » permanent des versions <= 2.0.8).
   let port = null;
   let reconnectDelay = 1000;
+  let reconnectTimer = null;
+  let waitingVisible = false;
+  // Reconnexion différée tant que la page est cachée (onglet en veille,
+  // app en arrière-plan) : pas de réveil périodique du processus de
+  // contenu pour un onglet que personne ne regarde. On reconnecte dès
+  // le retour au premier plan, avant que les flèches servent.
+  function scheduleReconnect() {
+    if (reconnectTimer || waitingVisible) return;
+    if (document.hidden) {
+      waitingVisible = true;
+      const onVis = () => {
+        if (document.hidden) return;
+        document.removeEventListener("visibilitychange", onVis);
+        waitingVisible = false;
+        connect();
+      };
+      document.addEventListener("visibilitychange", onVis);
+      return;
+    }
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+  }
   function connect() {
     try {
       port = browser.runtime.connectNative("browser");
@@ -28,13 +53,11 @@
       }, 50);
       port.onDisconnect.addListener(() => {
         port = null;
-        setTimeout(connect, reconnectDelay);
-        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+        scheduleReconnect();
       });
     } catch (e) {
       port = null;
-      setTimeout(connect, reconnectDelay);
-      reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+      scheduleReconnect();
     }
   }
   connect();
@@ -74,9 +97,14 @@
   }
 
   // --- Surbrillance : cadre superposé impossible à rater sur petit écran ---
+  // Dernière position écrite : réécrire les mêmes styles relance
+  // style + peinture du cadre (grosse ombre floue) pour rien, à
+  // chaque timer/rAF/scroll qui ne déplace pas la sélection.
+  let lastPlaced = null;
   let overlay = null;
   function ensureOverlay() {
     if (overlay && overlay.isConnected) return overlay;
+    lastPlaced = null; // nouvel élément : forcer l'écriture des styles
     overlay = document.createElement("div");
     overlay.id = "__midori_dpad_highlight";
     overlay.setAttribute("style",
@@ -91,7 +119,8 @@
   }
   function placeOverlay() {
     if (!selected || !selected.isConnected) {
-      if (overlay) overlay.style.display = "none";
+      if (overlay && lastPlaced !== null) overlay.style.display = "none";
+      lastPlaced = null;
       return;
     }
     const r = selected.getBoundingClientRect();
@@ -101,11 +130,16 @@
       rootEl.appendChild(o);
     }
     const pad = 4;
+    const left = r.left - pad, top = r.top - pad;
+    const width = r.width + pad * 2, height = r.height + pad * 2;
+    if (lastPlaced && lastPlaced[0] === left && lastPlaced[1] === top &&
+        lastPlaced[2] === width && lastPlaced[3] === height) return;
+    lastPlaced = [left, top, width, height];
     o.style.display = "block";
-    o.style.left = (r.left - pad) + "px";
-    o.style.top = (r.top - pad) + "px";
-    o.style.width = (r.width + pad * 2) + "px";
-    o.style.height = (r.height + pad * 2) + "px";
+    o.style.left = left + "px";
+    o.style.top = top + "px";
+    o.style.width = width + "px";
+    o.style.height = height + "px";
   }
   let rafPending = false;
   function schedulePlace() {
@@ -148,7 +182,29 @@
            r.right > 0 && r.left < window.innerWidth;
   }
 
-  function findCookieButtons() {
+  // Texte d'un candidat cookie sans innerText quand c'est possible :
+  // innerText force un calcul de mise en page et parcourt le sous-arbre,
+  // pour chaque div/span du bandeau, à chaque scan. Une feuille donne
+  // le même texte via textContent ; un bouton/lien avec enfants garde
+  // innerText (espaces entre blocs, ex. « continuer sans accepter »).
+  function cookieText(e) {
+    const t = (e.getAttribute && (e.getAttribute("aria-label") ||
+      e.getAttribute("title"))) ||
+      (e.children && e.children.length > 0 && e.tagName !== "INPUT"
+        ? e.innerText : e.textContent) ||
+      e.value || "";
+    return String(t).trim().replace(/\s+/g, " ").slice(0, 60);
+  }
+  // Scan cookies borné en fréquence : collect() l'appelait à chaque
+  // flèche (sélecteurs d'attributs sur tout le DOM + styles calculés),
+  // alors qu'un bandeau ne change pas entre deux appuis rapprochés.
+  // L'observateur ci-dessous force un scan quand le DOM bouge ; un
+  // bandeau tardif est repris au plus tard 1,5 s d'appuis plus tard.
+  let lastCookieScan = 0;
+  function findCookieButtons(force) {
+    const now = Date.now();
+    if (!force && now - lastCookieScan < 1500) return cookiePriority;
+    lastCookieScan = now;
     const refuse = [], close = [], accept = [];
     const boxes = document.querySelectorAll(COOKIE_BOX);
     for (let i = 0; i < boxes.length && i < 40; i++) {
@@ -158,15 +214,20 @@
         'button,a[href],input,[role="button"],[tabindex],div,span');
       for (let j = 0; j < cand.length && j < 200; j++) {
         const e = cand[j];
-        const text = labelOf(e);
-        if (!text || text.length > 40) continue;
+        // Contrôles bon marché d'abord, style calculé en dernier :
+        // seuls les candidats dont le texte matche paient visibleRect.
         // Un conteneur porte le texte de ses enfants : garder la feuille.
         if (e.children && e.children.length > 0 &&
             e.tagName !== "BUTTON" && e.tagName !== "A") continue;
+        const text = cookieText(e);
+        if (!text || text.length > 40) continue;
+        let bucket = null;
+        if (RE_REFUSE.test(text)) bucket = refuse;
+        else if (RE_CLOSE.test(text)) bucket = close;
+        else if (RE_ACCEPT.test(text)) bucket = accept;
+        if (!bucket) continue;
         if (!visibleRect(e)) continue;
-        if (RE_REFUSE.test(text)) refuse.push(e);
-        else if (RE_CLOSE.test(text)) close.push(e);
-        else if (RE_ACCEPT.test(text)) accept.push(e);
+        bucket.push(e);
       }
     }
     cookiePriority = refuse.concat(close, accept);
@@ -184,14 +245,28 @@
   }
   // Les bandeaux arrivent souvent après le chargement : observation
   // bornée dans le temps, débouncée, pour ne pas peser sur le CPU.
+  // Un MutationObserver sur tout le sous-arbre met en file un
+  // enregistrement par mutation du site : sur une page très animée,
+  // on coupe dès le bandeau trouvé et signalé, on ignore nos propres
+  // mutations (cadre de sélection, style cosmétique) et on ne scanne
+  // pas page cachée (le scan borné de collect() reprendra au retour).
   let cookieTimer = null;
-  const cookieObserver = new MutationObserver(() => {
-    if (cookieTimer) return;
+  const cookieObserver = new MutationObserver(records => {
+    let own = true;
+    for (const rec of records) {
+      for (const n of rec.addedNodes)
+        if (n !== overlay && n.id !== "__midori_dpad_cosmetic") own = false;
+      for (const n of rec.removedNodes)
+        if (n !== overlay && n.id !== "__midori_dpad_cosmetic") own = false;
+    }
+    if (own || cookieTimer) return;
     cookieTimer = setTimeout(() => {
       cookieTimer = null;
-      findCookieButtons();
+      if (document.hidden) return;
+      findCookieButtons(true);
       maybeReportCookie();
-    }, 600);
+      if (cookieReported) cookieObserver.disconnect();
+    }, 1500);
   });
   try {
     cookieObserver.observe(document.documentElement,
@@ -207,31 +282,44 @@
     '[tabindex],[onclick],[contenteditable="true"],[contenteditable=""],' +
     '[style*="cursor: pointer"],[style*="cursor:pointer"],' +
     'iframe[src*="recaptcha"],iframe[title*="reCAPTCHA" i]';
-  function collect() {
-    findCookieButtons();
+  // Rectangles réutilisés par move() : collect() les calcule déjà pour
+  // le test de visibilité, les redemander ensuite allouait un DOMRect
+  // par élément et par flèche (jusqu'à 1500) plus une Map complète.
+  function collectWithRects() {
+    findCookieButtons(false);
     const nodes = document.querySelectorAll(ACTIONABLE);
     const out = [];
+    const rects = [];
     const seen = new Set();
-    // Borné : getComputedStyle sur des milliers d'éléments à chaque
-    // touche sature le petit CPU du Keitai.
-    for (let i = 0; i < nodes.length && out.length < 1500; i++) {
+    // Borné des deux côtés : éléments retenus (1500) et éléments
+    // examinés (8000). Sans la seconde borne, une page avec des
+    // dizaines de milliers d'éléments cachés payait un style calculé
+    // par élément à chaque flèche, le plafond de sortie jamais atteint.
+    for (let i = 0; i < nodes.length && i < 8000 && out.length < 1500; i++) {
       const e = nodes[i];
       if (seen.has(e) || e === overlay) continue;
       if (e.getAttribute && e.getAttribute("tabindex") === "-1" &&
           e.tagName !== "A" && e.tagName !== "BUTTON" &&
           !cookieSet.has(e)) continue;
-      if (!visibleRect(e)) continue;
+      const r = visibleRect(e);
+      if (!r) continue;
       seen.add(e);
       out.push(e);
+      rects.push(r);
     }
     // Boutons cookies en div/span : ajoutés même hors sélecteur.
     for (const e of cookiePriority) {
-      if (!seen.has(e) && out.length < 1500 && visibleRect(e)) {
-        seen.add(e);
-        out.push(e);
-      }
+      if (seen.has(e) || out.length >= 1500) continue;
+      const r = visibleRect(e);
+      if (!r) continue;
+      seen.add(e);
+      out.push(e);
+      rects.push(r);
     }
-    return out;
+    return { els: out, rects: rects };
+  }
+  function collect() {
+    return collectWithRects().els;
   }
 
   function isEditable(e) {
@@ -241,12 +329,26 @@
         "url","number"].indexOf(e.type) >= 0));
   }
   // Saisie dans un champ : l'app ne doit pas voler les touches 1..9.
+  // État dédupliqué : select() donne le focus à chaque flèche, sans
+  // dédup chaque appui envoyait un message focus en plus du selected.
+  // Au retour au premier plan on resignale sans dédup : l'app a pu
+  // réinitialiser son état en changeant d'onglet pendant ce temps.
+  let lastEditable = false;
+  function reportFocus(editable, force) {
+    if (!force && editable === lastEditable) return;
+    lastEditable = editable;
+    report("focus", { editable: editable });
+  }
   document.addEventListener("focusin", e => {
-    report("focus", { editable: isEditable(e.target) });
+    reportFocus(isEditable(e.target), false);
   }, true);
   document.addEventListener("focusout", () => {
-    report("focus", { editable: false });
+    reportFocus(false, false);
   }, true);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden)
+      reportFocus(isEditable(document.activeElement), true);
+  });
   function select(e) {
     selected = e;
     const editable = isEditable(e);
@@ -256,14 +358,18 @@
     try { e.scrollIntoView({ block: "center", inline: "nearest" }); } catch (err) {}
     placeOverlay();
     report("selected", { label: labelOf(e), kind: kindOf(e), editable: editable });
-    requestAnimationFrame(placeOverlay);
-    setTimeout(placeOverlay, 60);
+    // Repositionnement après défilement : le listener scroll (rAF
+    // dédupliqué) suit un scroll animé image par image, un seul timer
+    // tardif suffit pour un décalage de mise en page sans scroll.
+    schedulePlace();
     setTimeout(placeOverlay, 200);
   }
 
   // --- Navigation spatiale : élément le plus proche dans la direction ---
   function move(dir) {
-    const els = collect();
+    const collected = collectWithRects();
+    const els = collected.els;
+    const rects = collected.rects;
     report("links", { count: els.length, cookies: cookiePriority.length });
     if (!els.length) { selected = null; placeOverlay(); report("noLinks"); return; }
 
@@ -281,22 +387,30 @@
       }
     }
 
-    const rects = new Map();
-    for (const e of els) rects.set(e, e.getBoundingClientRect());
-
-    if (!selected || !rects.has(selected)) {
-      const visible = els.filter(e => inViewportRect(rects.get(e)));
-      const pool = visible.length ? visible : els;
-      select((dir === "left" || dir === "up") ? pool[pool.length - 1] : pool[0]);
+    const selIndex = selected ? els.indexOf(selected) : -1;
+    if (selIndex < 0) {
+      // Premier/dernier visible dans l'ordre du document, en un passage.
+      let firstVisible = null, lastVisible = null;
+      for (let i = 0; i < els.length; i++) {
+        if (inViewportRect(rects[i])) {
+          if (!firstVisible) firstVisible = els[i];
+          lastVisible = els[i];
+        }
+      }
+      if (dir === "left" || dir === "up")
+        select(lastVisible || els[els.length - 1]);
+      else
+        select(firstVisible || els[0]);
       return;
     }
 
-    const cur = rects.get(selected);
+    const cur = rects[selIndex];
     const cx = cur.left + cur.width / 2, cy = cur.top + cur.height / 2;
     let best = null, bestScore = Infinity;
-    for (const e of els) {
+    for (let i = 0; i < els.length; i++) {
+      const e = els[i];
       if (e === selected) continue;
-      const r = rects.get(e);
+      const r = rects[i];
       const ex = r.left + r.width / 2, ey = r.top + r.height / 2;
       const dx = ex - cx, dy = ey - cy;
       let primary, secondary;
@@ -375,6 +489,7 @@
     if (cosmeticDone) return;
     cosmeticDone = true;
     const s = document.createElement("style");
+    s.id = "__midori_dpad_cosmetic";
     // Volontairement aucun sélecteur cookie/consent : masquer un bandeau
     // sans répondre bloque le site et empêche de le fermer proprement.
     s.textContent = '[class*="ad-banner"],[id*="ad-banner"],[class*="adsbygoogle"],' +
